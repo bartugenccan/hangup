@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Write},
     net::TcpListener,
     process,
 };
@@ -10,6 +10,7 @@ fn main() {
         .expect("Port argümanı verilmedi")
         .parse()
         .expect("Geçerli bir u16 girilmedi");
+    let tokens = parse_tokens_flag();
 
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -70,7 +71,7 @@ fn main() {
         println!("{peer} path: {path}");
         let mut w = std::io::BufWriter::new(&stream);
 
-        if let Err(e) = respond(&mut w, &path) {
+        if let Err(e) = respond(&mut w, &path, tokens) {
             eprintln!("{peer} write error: {e}");
         }
     }
@@ -83,15 +84,29 @@ fn write_chunk(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.write_all(&chunk)
 }
 
-fn respond(w: &mut impl Write, path: &str) -> io::Result<()> {
+fn respond(w: &mut impl Write, path: &str, n_tokens: usize) -> io::Result<()> {
+    let mut generated_tokens = 0;
+    let mut written_tokens = 0;
     let tokens = ["Hel", "lo", " wor", "ld", "!"];
 
     if path == "/stream" {
         w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-        for token in tokens {
+        for token in tokens.iter().cycle().take(n_tokens) {
+            generated_tokens += 1;
             let formatted_token = format!("data: {token}\n\n");
             write_chunk(w, formatted_token.as_bytes())?;
-            w.flush()?; // Her token'ı beklemeden ağa it (5 kez)
+            match w.flush() {
+                Ok(()) => written_tokens += 1,
+                Err(e) => match e.kind() {
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
+                        eprintln!(
+                            "client gone: generated={generated_tokens} written={written_tokens}"
+                        );
+                        return Ok(());
+                    }
+                    _ => return Err(e),
+                },
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         write_chunk(w, b"data: [DONE]\n\n")?;
@@ -104,4 +119,24 @@ fn respond(w: &mut impl Write, path: &str) -> io::Result<()> {
 
     w.flush()?; // Kalan son parçaları (veya else bloğunu) hataları yakalayarak gönder (1 kez)
     Ok(())
+}
+
+/// `--tokens N`: /stream'in göndereceği token sayısı (varsayılan 5).
+/// Port birinci argümandır; bayrak ondan sonra gelir: `upstream 9000 --tokens 20`.
+fn parse_tokens_flag() -> usize {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    match args.as_slice() {
+        [] => 5,
+        [flag, n] if flag == "--tokens" => match n.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                eprintln!("--tokens pozitif bir tam sayı olmalı, gelen: {n:?}");
+                process::exit(2)
+            }
+        },
+        _ => {
+            eprintln!("kullanım: upstream <port> [--tokens N]");
+            process::exit(2)
+        }
+    }
 }

@@ -198,3 +198,45 @@ pub fn parse_sse(body: &[u8]) -> Vec<SseEvent> {
     }
     events
 }
+
+/// stdout'u ve stderr'i okunabilen, ek argümanlı bir upstream.
+/// stderr satırları ayrı bir thread'de okunup kanala aktarılır; test `recv_timeout` ile süre sınırlı bekler.
+pub struct ServerWithStderr {
+    pub addr: String,
+    pub stderr: std::sync::mpsc::Receiver<String>,
+    _stdout: BufReader<ChildStdout>,
+    _guard: ChildGuard,
+}
+
+pub fn start_server_with_args(extra: &[&str]) -> ServerWithStderr {
+    let child = Command::new(env!("CARGO_BIN_EXE_upstream"))
+        .arg("0")
+        .args(extra)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("upstream binary çalıştırılamadı");
+    let mut guard = ChildGuard(child);
+    let mut stdout = BufReader::new(guard.0.stdout.take().unwrap());
+    let stderr = BufReader::new(guard.0.stderr.take().unwrap());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("listening satırı okunamadı");
+    let addr = line
+        .trim()
+        .strip_prefix("listening on ")
+        .unwrap_or_else(|| panic!("beklenen 'listening on <addr>', gelen: {line:?}"))
+        .to_string();
+
+    ServerWithStderr { addr, stderr: rx, _stdout: stdout, _guard: guard }
+}

@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     net::TcpListener,
     process,
 };
@@ -44,6 +44,7 @@ fn main() {
                 continue;
             }
         }
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
 
         loop {
             line.clear();
@@ -66,14 +67,41 @@ fn main() {
             }
         }
 
-        let body = "hello";
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            body.len(),
-            body
-        );
-        if let Err(e) = stream.write_all(response.as_bytes()) {
-            eprintln!("{peer} write error: {e}")
+        println!("{peer} path: {path}");
+        let mut w = std::io::BufWriter::new(&stream);
+
+        if let Err(e) = respond(&mut w, &path) {
+            eprintln!("{peer} write error: {e}");
         }
     }
+}
+
+fn write_chunk(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut chunk = format!("{:x}\r\n", data.len()).into_bytes();
+    chunk.extend_from_slice(data);
+    chunk.extend_from_slice(b"\r\n");
+    w.write_all(&chunk)
+}
+
+fn respond(w: &mut impl Write, path: &str) -> io::Result<()> {
+    let tokens = ["Hel", "lo", " wor", "ld", "!"];
+
+    if path == "/stream" {
+        w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        for token in tokens {
+            let formatted_token = format!("data: {token}\n\n");
+            write_chunk(w, formatted_token.as_bytes())?;
+            w.flush()?; // Her token'ı beklemeden ağa it (5 kez)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        write_chunk(w, b"data: [DONE]\n\n")?;
+        write_chunk(w, b"")?;
+    } else {
+        w.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        write_chunk(w, b"hello")?;
+        write_chunk(w, b"")?;
+    }
+
+    w.flush()?; // Kalan son parçaları (veya else bloğunu) hataları yakalayarak gönder (1 kez)
+    Ok(())
 }

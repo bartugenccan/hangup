@@ -19,6 +19,14 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Aynı testler iki sunucuda da koşar: `tests/async_impl.rs` diğer test dosyalarını içine alır ve
+/// kendi crate adıyla derlenir; ad `async_impl` ise sunucu async sürümle başlar.
+pub const IMPL: &str = if is_async() { "async" } else { "sync" };
+
+pub const fn is_async() -> bool {
+    matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"async_impl")
+}
+
 /// Port 0'da çalışan bir upstream.
 /// `_stdout` bilerek tutulur: pipe'ın okuma ucu kapanırsa sunucunun sonraki
 /// `println!`'ı EPIPE alır ve panic eder.
@@ -30,7 +38,7 @@ pub struct Server {
 
 pub fn start_server() -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_upstream"))
-        .arg("0")
+        .args(["0", "--impl", IMPL])
         .stdout(Stdio::piped())
         .spawn()
         .expect("upstream binary çalıştırılamadı");
@@ -210,7 +218,7 @@ pub struct ServerWithStderr {
 
 pub fn start_server_with_args(extra: &[&str]) -> ServerWithStderr {
     let child = Command::new(env!("CARGO_BIN_EXE_upstream"))
-        .arg("0")
+        .args(["0", "--impl", IMPL])
         .args(extra)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -239,4 +247,10 @@ pub fn start_server_with_args(extra: &[&str]) -> ServerWithStderr {
         .to_string();
 
     ServerWithStderr { addr, stderr: rx, _stdout: stdout, _guard: guard }
+}
+
+impl ServerWithStderr {
+    pub fn pid(&self) -> u32 {
+        self._guard.0.id()
+    }
 }

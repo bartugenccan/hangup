@@ -11,7 +11,8 @@ use std::{
 const TOKENS: usize = 20;
 
 /// stderr'de `client gone: generated=G written=W` satırını süre sınırıyla bekler; (G, W) döndürür.
-fn wait_client_gone(stderr: &Receiver<String>, within: Duration) -> Option<(usize, usize)> {
+/// Async sürümde socket'e hyper yazar; written gözlenemez ve satırda bulunmaz (W = None).
+fn wait_client_gone(stderr: &Receiver<String>, within: Duration) -> Option<(usize, Option<usize>)> {
     let deadline = Instant::now() + within;
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
@@ -22,7 +23,7 @@ fn wait_client_gone(stderr: &Receiver<String>, within: Duration) -> Option<(usiz
     }
 }
 
-fn parse_gone(rest: &str) -> Option<(usize, usize)> {
+fn parse_gone(rest: &str) -> Option<(usize, Option<usize>)> {
     let mut g = None;
     let mut w = None;
     for part in rest.split_whitespace() {
@@ -32,7 +33,7 @@ fn parse_gone(rest: &str) -> Option<(usize, usize)> {
             _ => {}
         }
     }
-    Some((g?, w?))
+    Some((g?, w))
 }
 
 /// `/stream` ister, `n` SSE olayı gelene kadar okur ve okunan olay sayısını döndürerek bağlantıyı kapatır.
@@ -55,9 +56,10 @@ fn read_events_then_close(addr: &str, n: usize) -> usize {
 
 #[test]
 fn parse_gone_reads_both_counts() {
-    assert_eq!(parse_gone("generated=7 written=6"), Some((7, 6)));
-    assert_eq!(parse_gone("written=6 generated=7"), Some((7, 6)));
-    assert_eq!(parse_gone("generated=7"), None);
+    assert_eq!(parse_gone("generated=7 written=6"), Some((7, Some(6))));
+    assert_eq!(parse_gone("written=6 generated=7"), Some((7, Some(6))));
+    assert_eq!(parse_gone("generated=7"), Some((7, None)));
+    assert_eq!(parse_gone("written=6"), None);
 }
 
 #[test]
@@ -67,6 +69,8 @@ fn notices_client_gone_once_and_keeps_serving() {
 
     let (g, w) = wait_client_gone(&server.stderr, Duration::from_secs(5))
         .expect("5 s içinde 'client gone' satırı gelmedi");
+    assert_eq!(w.is_none(), common::is_async(), "written yalnız sync sürümde yazılmalı");
+    let w = w.unwrap_or(g);
     assert!(w >= read, "written={w}, istemci {read} olay okudu: W okunandan küçük olamaz");
     assert!(w <= g, "written={w} > generated={g}");
     assert!(g < TOKENS, "generated={g}: sunucu {TOKENS} token'ın hepsini üretmiş, durmamış");

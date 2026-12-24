@@ -1,4 +1,4 @@
-mod common;
+pub mod common;
 
 use common::{decode_chunked, request, split_response, start_server_with_args, ServerWithStderr};
 use std::{
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// `/stats`'taki `active` alanını okur; alan sırasına ve boşluklara bağlı değildir.
-fn active(server: &ServerWithStderr) -> u64 {
+pub fn active(server: &ServerWithStderr) -> u64 {
     let raw = request(&server.addr, &["GET /stats HTTP/1.1\r\nHost: x\r\n\r\n"]);
     let text = String::from_utf8(decode_chunked(&split_response(&raw).2)).unwrap();
     text.trim()

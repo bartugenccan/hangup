@@ -4,3 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-stream = "0.3.6"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

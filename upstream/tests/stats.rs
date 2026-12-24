@@ -134,3 +134,22 @@ fn client_gone_while_writing_done_is_counted() {
     let count = log.iter().filter(|l| l.starts_with("client gone: ")).count();
     assert_eq!(count, 1, "'client gone' tam bir kez yazılmalı; stderr: {log:?}");
 }
+
+#[test]
+fn generation_stops_after_client_leaves() {
+    // 50 token yaklaşık 10 s: akış kendiliğinden bitemez, sayı ancak üretim durursa sabit kalır.
+    let server = start_server_with_args(&["--tokens", "50"]);
+    let mut s = open_stream(&server.addr);
+    let mut buf = [0u8; 1024];
+    let mut events = 0;
+    while events < 3 {
+        let k = s.read(&mut buf).unwrap();
+        assert!(k > 0);
+        events += buf[..k].windows(2).filter(|w| w == b"\n\n").count();
+    }
+    drop(s);
+    thread::sleep(Duration::from_secs(1));
+    let after_1s = stats(&server.addr).2;
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(stats(&server.addr).2, after_1s, "istemci gittikten sonra üretim sürüyor");
+}

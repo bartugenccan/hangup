@@ -1,3 +1,5 @@
+mod async_server;
+
 use std::{
     io::{self, BufRead, BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -14,6 +16,18 @@ struct Stats {
     generated: AtomicU64,
     gone: AtomicU64,
     active: AtomicU64,
+}
+
+impl Stats {
+    fn to_json(&self) -> String {
+        let (c, g, ge, a) = (
+            self.connections.load(Ordering::Relaxed),
+            self.gone.load(Ordering::Relaxed),
+            self.generated.load(Ordering::Relaxed),
+            self.active.load(Ordering::Relaxed),
+        );
+        format!(r#"{{"connections":{c},"gone":{g},"generated":{ge},"active":{a}}}"#)
+    }
 }
 
 struct ActiveGuard<'a>(&'a Stats);
@@ -37,7 +51,17 @@ fn main() {
         .expect("Port argümanı verilmedi")
         .parse()
         .expect("Geçerli bir u16 girilmedi");
-    let tokens = parse_tokens_flag();
+    let (tokens, use_async) = parse_flags();
+
+    let stats = Arc::new(Stats {
+        connections: AtomicU64::new(0),
+        generated: AtomicU64::new(0),
+        gone: AtomicU64::new(0),
+        active: AtomicU64::new(0),
+    });
+    if use_async {
+        return async_server::run(port, tokens, stats);
+    }
 
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -49,13 +73,6 @@ fn main() {
     let addr = listener.local_addr().unwrap();
 
     println!("listening on {addr}");
-
-    let stats = Arc::new(Stats {
-        connections: AtomicU64::new(0),
-        generated: AtomicU64::new(0),
-        gone: AtomicU64::new(0),
-        active: AtomicU64::new(0),
-    });
 
     loop {
         let (stream, peer) = match listener.accept() {
@@ -95,13 +112,7 @@ fn respond(w: &mut impl Write, path: &str, n_tokens: usize, stats: &Stats) -> io
         }
         return Ok(());
     } else if path == "/stats" {
-        let (c, g, ge, a) = (
-            stats.connections.load(Ordering::Relaxed),
-            stats.gone.load(Ordering::Relaxed),
-            stats.generated.load(Ordering::Relaxed),
-            stats.active.load(Ordering::Relaxed),
-        );
-        let body = format!(r#"{{"connections":{c},"gone":{g},"generated":{ge},"active":{a}}}"#);
+        let body = stats.to_json();
         w.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
         )?;
@@ -117,24 +128,31 @@ fn respond(w: &mut impl Write, path: &str, n_tokens: usize, stats: &Stats) -> io
     Ok(())
 }
 
+/// Port birinci argümandır; bayraklar ondan sonra, istenen sırada gelir.
 /// `--tokens N`: /stream'in göndereceği token sayısı (varsayılan 5).
-/// Port birinci argümandır; bayrak ondan sonra gelir: `upstream 9000 --tokens 20`.
-fn parse_tokens_flag() -> usize {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    match args.as_slice() {
-        [] => 5,
-        [flag, n] if flag == "--tokens" => match n.parse::<usize>() {
-            Ok(n) if n > 0 => n,
+/// `--impl sync|async`: hangi sunucu çalışsın (varsayılan sync). Dönen `bool`: async mi?
+fn parse_flags() -> (usize, bool) {
+    let (mut tokens, mut use_async) = (5, false);
+    let mut args = std::env::args().skip(2);
+    while let Some(flag) = args.next() {
+        let value = args.next().unwrap_or_default();
+        match (flag.as_str(), value.as_str()) {
+            ("--tokens", n) => match n.parse::<usize>() {
+                Ok(n) if n > 0 => tokens = n,
+                _ => {
+                    eprintln!("--tokens pozitif bir tam sayı olmalı, gelen: {n:?}");
+                    process::exit(2)
+                }
+            },
+            ("--impl", "sync") => use_async = false,
+            ("--impl", "async") => use_async = true,
             _ => {
-                eprintln!("--tokens pozitif bir tam sayı olmalı, gelen: {n:?}");
+                eprintln!("kullanım: upstream <port> [--tokens N] [--impl sync|async]");
                 process::exit(2)
             }
-        },
-        _ => {
-            eprintln!("kullanım: upstream <port> [--tokens N]");
-            process::exit(2)
         }
     }
+    (tokens, use_async)
 }
 
 /// `/stream` akışını baştan sona yazar. Hataları ele almaz, `?` ile çağırana bırakır.

@@ -2,8 +2,8 @@ mod common;
 
 use common::{ChildGuard, decode_chunked, header, request, split_response, start_server};
 use std::{
-    io::Read,
-    net::TcpListener,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use std::{
 fn assert_chunked_hello(raw: &[u8]) {
     let (status, headers, body) = split_response(raw);
     assert_eq!(status, "HTTP/1.1 200 OK");
-    let te = header(&headers, "transfer-encoding").expect("Transfer-Encoding başlığı yok");
+    let te = header(&headers, "transfer-encoding").expect("missing Transfer-Encoding header");
     assert!(te.eq_ignore_ascii_case("chunked"), "Transfer-Encoding: {te:?}");
     assert_eq!(decode_chunked(&body), b"hello");
 }
@@ -27,7 +27,7 @@ fn decoder_ignores_chunk_boundaries() {
 #[test]
 fn responds_with_chunked_hello_to_split_request() {
     let server = start_server();
-    // Başlığın ortasından bölünmüş istek
+    // The request is split in the middle of a header
     let raw = request(&server.addr, &["GET / HTTP/1.1\r\nHo", "st: x\r\n\r\n"]);
     assert_chunked_hello(&raw);
 }
@@ -42,8 +42,21 @@ fn keeps_accepting_after_a_response() {
 }
 
 #[test]
+fn survives_clients_that_leave_before_finishing_the_request() {
+    let server = start_server();
+    for partial in ["", "GET / HT"] {
+        let mut client = TcpStream::connect(&server.addr).expect("failed to connect");
+        client.write_all(partial.as_bytes()).unwrap();
+        drop(client);
+
+        let raw = request(&server.addr, &["GET / HTTP/1.1\r\nHost: x\r\n\r\n"]);
+        assert_chunked_hello(&raw);
+    }
+}
+
+#[test]
 fn exits_with_error_when_port_is_in_use() {
-    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("test portu açılamadı");
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("failed to open the test port");
     let port = occupied.local_addr().unwrap().port();
 
     let child = Command::new(env!("CARGO_BIN_EXE_upstream"))
@@ -51,18 +64,18 @@ fn exits_with_error_when_port_is_in_use() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("upstream binary çalıştırılamadı");
+        .expect("failed to start upstream");
     let mut guard = ChildGuard(child);
 
-    // output() sınırsız bekler; bind yanlışlıkla başarılı olursa test asılı kalmasın.
+    // output() waits forever; if bind succeeds by mistake the test must not hang.
     let start = Instant::now();
     let status = loop {
-        if let Some(s) = guard.0.try_wait().expect("try_wait başarısız") {
+        if let Some(s) = guard.0.try_wait().expect("try_wait failed") {
             break s;
         }
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "upstream dolu portta çıkmadı (bind başarılı mı oldu?)"
+            "upstream did not exit on a busy port (did bind succeed?)"
         );
         thread::sleep(Duration::from_millis(10));
     };
@@ -77,6 +90,6 @@ fn exits_with_error_when_port_is_in_use() {
         .unwrap();
 
     assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert!(!stderr.contains("panicked"), "panic yerine kontrollü çıkış bekleniyordu: {stderr}");
-    assert!(stderr.to_lowercase().contains("in use"), "stderr nedeni söylemiyor: {stderr}");
+    assert!(!stderr.contains("panicked"), "expected a clean exit, not a panic: {stderr}");
+    assert!(stderr.to_lowercase().contains("in use"), "stderr does not give the reason: {stderr}");
 }

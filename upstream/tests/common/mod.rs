@@ -1,4 +1,4 @@
-//! Entegrasyon testlerinin ortak yardımcıları.
+//! Shared helpers for the integration tests.
 #![allow(dead_code)]
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-/// Test bitince (panic etse bile) child process'i öldürür ve bekler.
+/// Kills and waits for the child process when the test ends, even if it panics.
 pub struct ChildGuard(pub Child);
 
 impl Drop for ChildGuard {
@@ -19,17 +19,17 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Aynı testler iki sunucuda da koşar: `tests/async_impl.rs` diğer test dosyalarını içine alır ve
-/// kendi crate adıyla derlenir; ad `async_impl` ise sunucu async sürümle başlar.
+/// The same tests run against both servers: `tests/async_impl.rs` includes the other test files and
+/// is compiled under its own crate name; if that name is `async_impl`, the async server is started.
 pub const IMPL: &str = if is_async() { "async" } else { "sync" };
 
 pub const fn is_async() -> bool {
     matches!(env!("CARGO_CRATE_NAME").as_bytes(), b"async_impl")
 }
 
-/// Port 0'da çalışan bir upstream.
-/// `_stdout` bilerek tutulur: pipe'ın okuma ucu kapanırsa sunucunun sonraki
-/// `println!`'ı EPIPE alır ve panic eder.
+/// An upstream running on port 0.
+/// `_stdout` is kept on purpose: if the read end of the pipe closes, the server's next
+/// `println!` gets EPIPE and panics.
 pub struct Server {
     pub addr: String,
     _stdout: BufReader<ChildStdout>,
@@ -41,51 +41,51 @@ pub fn start_server() -> Server {
         .args(["0", "--impl", IMPL])
         .stdout(Stdio::piped())
         .spawn()
-        .expect("upstream binary çalıştırılamadı");
+        .expect("could not start the upstream binary");
     let mut guard = ChildGuard(child);
-    let mut stdout = BufReader::new(guard.0.stdout.take().expect("stdout pipe alınamadı"));
+    let mut stdout = BufReader::new(guard.0.stdout.take().expect("could not take the stdout pipe"));
 
     let mut line = String::new();
     stdout
         .read_line(&mut line)
-        .expect("listening satırı okunamadı");
+        .expect("could not read the listening line");
     let addr = line
         .trim()
         .strip_prefix("listening on ")
-        .unwrap_or_else(|| panic!("beklenen 'listening on <addr>', gelen: {line:?}"))
+        .unwrap_or_else(|| panic!("expected 'listening on <addr>', got: {line:?}"))
         .to_string();
 
     Server { addr, _stdout: stdout, _guard: guard }
 }
 
-/// İsteği verilen parçalar hâlinde, aralarda bekleyerek gönderir; yanıtın tamamını döndürür.
+/// Sends the request in the given parts, pausing between them; returns the whole response.
 pub fn request(addr: &str, parts: &[&str]) -> Vec<u8> {
-    let mut stream = TcpStream::connect(addr).expect("sunucuya bağlanılamadı");
+    let mut stream = TcpStream::connect(addr).expect("could not connect to the server");
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("read timeout ayarlanamadı");
+        .expect("could not set the read timeout");
 
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             thread::sleep(Duration::from_millis(50));
         }
-        stream.write_all(part.as_bytes()).expect("istek yazılamadı");
+        stream.write_all(part.as_bytes()).expect("could not write the request");
     }
 
     let mut response = Vec::new();
     stream
         .read_to_end(&mut response)
-        .expect("yanıt okunamadı (timeout?)");
+        .expect("could not read the response (timeout?)");
     response
 }
 
-/// Yanıtı (durum satırı, başlıklar, gövde) olarak ayırır.
+/// Splits the response into (status line, headers, body).
 pub fn split_response(raw: &[u8]) -> (String, Vec<(String, String)>, Vec<u8>) {
     let end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .expect("başlık sonu (\\r\\n\\r\\n) bulunamadı");
-    let head = std::str::from_utf8(&raw[..end]).expect("başlıklar UTF-8 değil");
+        .expect("end of headers (\\r\\n\\r\\n) not found");
+    let head = std::str::from_utf8(&raw[..end]).expect("headers are not UTF-8");
     let body = raw[end + 4..].to_vec();
 
     let mut lines = head.split("\r\n");
@@ -94,7 +94,7 @@ pub fn split_response(raw: &[u8]) -> (String, Vec<(String, String)>, Vec<u8>) {
         .map(|l| {
             let (name, value) = l
                 .split_once(':')
-                .unwrap_or_else(|| panic!("geçersiz başlık satırı: {l:?}"));
+                .unwrap_or_else(|| panic!("invalid header line: {l:?}"));
             (name.trim().to_string(), value.trim().to_string())
         })
         .collect();
@@ -108,32 +108,32 @@ pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
-/// RFC 9112 §7.1 chunked gövdeyi çözer. Chunk sınırlarına bağlı değildir.
+/// Decodes a chunked body (RFC 9112 §7.1). Does not depend on where chunks are split.
 pub fn decode_chunked(mut buf: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let eol = buf
             .windows(2)
             .position(|w| w == b"\r\n")
-            .expect("chunk uzunluk satırı bitmedi");
-        let size_line = std::str::from_utf8(&buf[..eol]).expect("chunk uzunluğu UTF-8 değil");
-        let size_hex = size_line.split(';').next().unwrap().trim(); // chunk extension'ları yok say
+            .expect("chunk size line did not end");
+        let size_line = std::str::from_utf8(&buf[..eol]).expect("chunk size is not UTF-8");
+        let size_hex = size_line.split(';').next().unwrap().trim(); // ignore chunk extensions
         let size = usize::from_str_radix(size_hex, 16)
-            .unwrap_or_else(|_| panic!("geçersiz chunk uzunluğu: {size_line:?}"));
+            .unwrap_or_else(|_| panic!("invalid chunk size: {size_line:?}"));
         buf = &buf[eol + 2..];
 
         if size == 0 {
-            return out; // son chunk; trailer'lar bu testte önemsiz
+            return out; // last chunk; trailers do not matter here
         }
-        assert!(buf.len() >= size + 2, "chunk verisi eksik");
+        assert!(buf.len() >= size + 2, "chunk data is incomplete");
         out.extend_from_slice(&buf[..size]);
-        assert_eq!(&buf[size..size + 2], b"\r\n", "chunk verisi \\r\\n ile bitmedi");
+        assert_eq!(&buf[size..size + 2], b"\r\n", "chunk data did not end with \\r\\n");
         buf = &buf[size + 2..];
     }
 }
 
-/// `decode_chunked` gibi, ama çözülen her byte'ın ham gövdedeki konumunu da döndürür.
-/// Böylece bir olayın bittiği byte'ın ağdan hangi okumada geldiği bulunabilir.
+/// Like `decode_chunked`, but also returns each decoded byte's position in the raw body,
+/// so a test can find which network read delivered the last byte of an event.
 pub fn decode_chunked_with_offsets(mut buf: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let total = buf.len();
     let mut out = Vec::new();
@@ -142,35 +142,35 @@ pub fn decode_chunked_with_offsets(mut buf: &[u8]) -> (Vec<u8>, Vec<usize>) {
         let eol = buf
             .windows(2)
             .position(|w| w == b"\r\n")
-            .expect("chunk uzunluk satırı bitmedi");
-        let size_line = std::str::from_utf8(&buf[..eol]).expect("chunk uzunluğu UTF-8 değil");
+            .expect("chunk size line did not end");
+        let size_line = std::str::from_utf8(&buf[..eol]).expect("chunk size is not UTF-8");
         let size_hex = size_line.split(';').next().unwrap().trim();
         let size = usize::from_str_radix(size_hex, 16)
-            .unwrap_or_else(|_| panic!("geçersiz chunk uzunluğu: {size_line:?}"));
+            .unwrap_or_else(|_| panic!("invalid chunk size: {size_line:?}"));
         buf = &buf[eol + 2..];
         if size == 0 {
             return (out, offsets);
         }
-        assert!(buf.len() >= size + 2, "chunk verisi eksik");
+        assert!(buf.len() >= size + 2, "chunk data is incomplete");
         let base = total - buf.len();
         out.extend_from_slice(&buf[..size]);
         offsets.extend(base..base + size);
-        assert_eq!(&buf[size..size + 2], b"\r\n", "chunk verisi \\r\\n ile bitmedi");
+        assert_eq!(&buf[size..size + 2], b"\r\n", "chunk data did not end with \\r\\n");
         buf = &buf[size + 2..];
     }
 }
 
-/// Bir SSE olayı: birleştirilmiş `data` alanı ve olayı bitiren boş satırın son byte'ının konumu.
+/// One SSE event: the joined `data` field and the position of the last byte of the blank line ending it.
 #[derive(Debug)]
 pub struct SseEvent {
     pub data: String,
     pub end: usize,
 }
 
-/// WHATWG HTML "event stream interpretation"ın test için yeterli alt kümesi:
-/// satırlar `\n` ya da `\r\n` ile biter; boş satır olayı teslim eder; `data:` değerinin başındaki
-/// tek boşluk atılır; birden çok `data` satırı `\n` ile birleşir; `:` ile başlayan satır yorumdur.
-/// Sonda boş satırla bitmeyen olay teslim edilmez.
+/// A subset of the WHATWG HTML "event stream interpretation" that is enough for these tests:
+/// lines end with `\n` or `\r\n`; a blank line dispatches the event; one leading space of a `data:`
+/// value is dropped; several `data` lines are joined with `\n`; a line starting with `:` is a comment.
+/// A final event without a blank line is not dispatched.
 pub fn parse_sse(body: &[u8]) -> Vec<SseEvent> {
     let mut events = Vec::new();
     let mut data: Option<String> = None;
@@ -182,7 +182,7 @@ pub fn parse_sse(body: &[u8]) -> Vec<SseEvent> {
         if line.last() == Some(&b'\r') {
             line = &line[..line.len() - 1];
         }
-        let line = std::str::from_utf8(line).expect("SSE satırı UTF-8 değil");
+        let line = std::str::from_utf8(line).expect("SSE line is not UTF-8");
         if line.is_empty() {
             if let Some(d) = data.take() {
                 events.push(SseEvent { data: d, end: line_end });
@@ -207,8 +207,8 @@ pub fn parse_sse(body: &[u8]) -> Vec<SseEvent> {
     events
 }
 
-/// stdout'u ve stderr'i okunabilen, ek argümanlı bir upstream.
-/// stderr satırları ayrı bir thread'de okunup kanala aktarılır; test `recv_timeout` ile süre sınırlı bekler.
+/// An upstream with extra arguments whose stdout and stderr can be read.
+/// A separate thread forwards stderr lines to a channel, so a test can wait with `recv_timeout`.
 pub struct ServerWithStderr {
     pub addr: String,
     pub stderr: std::sync::mpsc::Receiver<String>,
@@ -223,7 +223,7 @@ pub fn start_server_with_args(extra: &[&str]) -> ServerWithStderr {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("upstream binary çalıştırılamadı");
+        .expect("could not start the upstream binary");
     let mut guard = ChildGuard(child);
     let mut stdout = BufReader::new(guard.0.stdout.take().unwrap());
     let stderr = BufReader::new(guard.0.stderr.take().unwrap());
@@ -239,11 +239,11 @@ pub fn start_server_with_args(extra: &[&str]) -> ServerWithStderr {
     });
 
     let mut line = String::new();
-    stdout.read_line(&mut line).expect("listening satırı okunamadı");
+    stdout.read_line(&mut line).expect("could not read the listening line");
     let addr = line
         .trim()
         .strip_prefix("listening on ")
-        .unwrap_or_else(|| panic!("beklenen 'listening on <addr>', gelen: {line:?}"))
+        .unwrap_or_else(|| panic!("expected 'listening on <addr>', got: {line:?}"))
         .to_string();
 
     ServerWithStderr { addr, stderr: rx, _stdout: stdout, _guard: guard }

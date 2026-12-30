@@ -3,10 +3,17 @@ use std::net::{TcpListener, TcpStream};
 use std::process;
 
 fn main() {
-    let port = match std::env::args().nth(1) {
+    let port_arg = match std::env::args().nth(1) {
         Some(p) => p,
         None => {
             eprintln!("missing port");
+            process::exit(2);
+        }
+    };
+    let port = match port_arg.parse::<u16>() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("port is not a number: {}, {}", port_arg, e);
             process::exit(2);
         }
     };

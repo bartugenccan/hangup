@@ -93,3 +93,17 @@ fn exits_with_error_when_port_is_in_use() {
     assert!(!stderr.contains("panicked"), "expected a clean exit, not a panic: {stderr}");
     assert!(stderr.to_lowercase().contains("in use"), "stderr does not give the reason: {stderr}");
 }
+
+#[test]
+fn exits_with_2_when_the_port_is_not_a_number_up_to_65535() {
+    // 80000 does not fit in a port; a value like "aaa" is not a number at all.
+    for bad_port in ["aaa", "80000", "-5"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_upstream"))
+            .arg(bad_port)
+            .output()
+            .expect("failed to start upstream");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "port {bad_port:?}, stderr: {stderr}");
+        assert!(stderr.contains(bad_port), "stderr does not show the bad value: {stderr}");
+    }
+}
